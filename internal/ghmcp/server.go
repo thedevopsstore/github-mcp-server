@@ -207,6 +207,48 @@ type StdioServerConfig struct {
 	ContentWindowSize int
 }
 
+type HTTPServerConfig struct {
+	// Version of the server
+	Version string
+
+	// GitHub Host to target for API requests (e.g. github.com or github.enterprise.com)
+	Host string
+
+	// GitHub Token to authenticate with the GitHub API
+	Token string
+
+	// EnabledToolsets is a list of toolsets to enable
+	// See: https://github.com/github/github-mcp-server?tab=readme-ov-file#tool-configuration
+	EnabledToolsets []string
+
+	// Whether to enable dynamic toolsets
+	// See: https://github.com/github/github-mcp-server?tab=readme-ov-file#dynamic-tool-discovery
+	DynamicToolsets bool
+
+	// ReadOnly indicates if we should only register read-only tools
+	ReadOnly bool
+
+	// ExportTranslations indicates if we should export translations
+	// See: https://github.com/github/github-mcp-server?tab=readme-ov-file#i18n--overriding-descriptions
+	ExportTranslations bool
+
+	// EnableCommandLogging indicates if we should log commands
+	EnableCommandLogging bool
+
+	// Path to the log file if not stderr
+	LogFilePath string
+
+	// Content window size
+	ContentWindowSize int
+
+	// HTTP server configuration
+	Address           string
+	BaseURL           string
+	BasePath          string
+	KeepAlive         bool
+	KeepAliveInterval time.Duration
+}
+
 // RunStdioServer is not concurrent safe.
 func RunStdioServer(cfg StdioServerConfig) error {
 	// Create app context
@@ -279,6 +321,97 @@ func RunStdioServer(cfg StdioServerConfig) error {
 		if err != nil {
 			logger.Error("error running server", "error", err)
 			return fmt.Errorf("error running server: %w", err)
+		}
+	}
+
+	return nil
+}
+
+// RunHTTPServer starts an HTTP server with SSE support for MCP communication.
+func RunHTTPServer(cfg HTTPServerConfig) error {
+	// Create app context
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	t, dumpTranslations := translations.TranslationHelper()
+
+	ghServer, err := NewMCPServer(MCPServerConfig{
+		Version:           cfg.Version,
+		Host:              cfg.Host,
+		Token:             cfg.Token,
+		EnabledToolsets:   cfg.EnabledToolsets,
+		DynamicToolsets:   cfg.DynamicToolsets,
+		ReadOnly:          cfg.ReadOnly,
+		Translator:        t,
+		ContentWindowSize: cfg.ContentWindowSize,
+	})
+	if err != nil {
+		return fmt.Errorf("failed to create MCP server: %w", err)
+	}
+
+	// Create SSE server with options
+	opts := []server.SSEOption{
+		server.WithBaseURL(cfg.BaseURL),
+		server.WithStaticBasePath(cfg.BasePath),
+	}
+
+	if cfg.KeepAlive {
+		opts = append(opts, server.WithKeepAliveInterval(cfg.KeepAliveInterval))
+	}
+
+	sseServer := server.NewSSEServer(ghServer, opts...)
+
+	var slogHandler slog.Handler
+	var logOutput io.Writer
+	if cfg.LogFilePath != "" {
+		file, err := os.OpenFile(cfg.LogFilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+		if err != nil {
+			return fmt.Errorf("failed to open log file: %w", err)
+		}
+		logOutput = file
+		slogHandler = slog.NewTextHandler(logOutput, &slog.HandlerOptions{Level: slog.LevelDebug})
+	} else {
+		logOutput = os.Stderr
+		slogHandler = slog.NewTextHandler(logOutput, &slog.HandlerOptions{Level: slog.LevelInfo})
+	}
+	logger := slog.New(slogHandler)
+	logger.Info("starting HTTP server",
+		"version", cfg.Version,
+		"host", cfg.Host,
+		"address", cfg.Address,
+		"baseURL", cfg.BaseURL,
+		"basePath", cfg.BasePath,
+		"dynamicToolsets", cfg.DynamicToolsets,
+		"readOnly", cfg.ReadOnly,
+		"keepAlive", cfg.KeepAlive)
+
+	if cfg.ExportTranslations {
+		// Once server is initialized, all translations are loaded
+		dumpTranslations()
+	}
+
+	// Start the HTTP server
+	errC := make(chan error, 1)
+	go func() {
+		logger.Info("GitHub MCP HTTP Server starting", "address", cfg.Address)
+		_, _ = fmt.Fprintf(logOutput, "GitHub MCP HTTP Server running on %s\n", cfg.Address)
+		_, _ = fmt.Fprintf(logOutput, "SSE endpoint: %s%s/sse\n", cfg.BaseURL, cfg.BasePath)
+		_, _ = fmt.Fprintf(logOutput, "Message endpoint: %s%s/message\n", cfg.BaseURL, cfg.BasePath)
+
+		errC <- sseServer.Start(cfg.Address)
+	}()
+
+	// Wait for shutdown signal
+	select {
+	case <-ctx.Done():
+		logger.Info("shutting down HTTP server", "signal", "context done")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		return sseServer.Shutdown(shutdownCtx)
+	case err := <-errC:
+		if err != nil {
+			logger.Error("error running HTTP server", "error", err)
+			return fmt.Errorf("error running HTTP server: %w", err)
 		}
 	}
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/github/github-mcp-server/internal/ghmcp"
 	"github.com/github/github-mcp-server/pkg/github"
@@ -65,6 +66,47 @@ var (
 			return ghmcp.RunStdioServer(stdioServerConfig)
 		},
 	}
+
+	httpCmd = &cobra.Command{
+		Use:   "http",
+		Short: "Start HTTP server with SSE support",
+		Long:  `Start a server that communicates via HTTP using Server-Sent Events (SSE) for real-time communication.`,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			token := viper.GetString("personal_access_token")
+			if token == "" {
+				return errors.New("GITHUB_PERSONAL_ACCESS_TOKEN not set")
+			}
+
+			var enabledToolsets []string
+			if err := viper.UnmarshalKey("toolsets", &enabledToolsets); err != nil {
+				return fmt.Errorf("failed to unmarshal toolsets: %w", err)
+			}
+
+			// No passed toolsets configuration means we enable the default toolset
+			if len(enabledToolsets) == 0 {
+				enabledToolsets = []string{github.ToolsetMetadataDefault.ID}
+			}
+
+			httpServerConfig := ghmcp.HTTPServerConfig{
+				Version:              version,
+				Host:                 viper.GetString("host"),
+				Token:                token,
+				EnabledToolsets:      enabledToolsets,
+				DynamicToolsets:      viper.GetBool("dynamic_toolsets"),
+				ReadOnly:             viper.GetBool("read-only"),
+				ExportTranslations:   viper.GetBool("export-translations"),
+				EnableCommandLogging: viper.GetBool("enable-command-logging"),
+				LogFilePath:          viper.GetString("log-file"),
+				ContentWindowSize:    viper.GetInt("content-window-size"),
+				Address:              viper.GetString("address"),
+				BaseURL:              viper.GetString("base-url"),
+				BasePath:             viper.GetString("base-path"),
+				KeepAlive:            viper.GetBool("keep-alive"),
+				KeepAliveInterval:    viper.GetDuration("keep-alive-interval"),
+			}
+			return ghmcp.RunHTTPServer(httpServerConfig)
+		},
+	}
 )
 
 func init() {
@@ -83,6 +125,13 @@ func init() {
 	rootCmd.PersistentFlags().String("gh-host", "", "Specify the GitHub hostname (for GitHub Enterprise etc.)")
 	rootCmd.PersistentFlags().Int("content-window-size", 5000, "Specify the content window size")
 
+	// HTTP-specific flags
+	httpCmd.Flags().String("address", ":8080", "Address to listen on (e.g., :8080 or 0.0.0.0:8080)")
+	httpCmd.Flags().String("base-url", "", "Base URL for the server (e.g., http://localhost:8080)")
+	httpCmd.Flags().String("base-path", "/mcp", "Base path for MCP endpoints")
+	httpCmd.Flags().Bool("keep-alive", true, "Enable keep-alive ping messages")
+	httpCmd.Flags().Duration("keep-alive-interval", 30*time.Second, "Interval for keep-alive ping messages")
+
 	// Bind flag to viper
 	_ = viper.BindPFlag("toolsets", rootCmd.PersistentFlags().Lookup("toolsets"))
 	_ = viper.BindPFlag("dynamic_toolsets", rootCmd.PersistentFlags().Lookup("dynamic-toolsets"))
@@ -93,8 +142,16 @@ func init() {
 	_ = viper.BindPFlag("host", rootCmd.PersistentFlags().Lookup("gh-host"))
 	_ = viper.BindPFlag("content-window-size", rootCmd.PersistentFlags().Lookup("content-window-size"))
 
+	// Bind HTTP-specific flags
+	_ = viper.BindPFlag("address", httpCmd.Flags().Lookup("address"))
+	_ = viper.BindPFlag("base-url", httpCmd.Flags().Lookup("base-url"))
+	_ = viper.BindPFlag("base-path", httpCmd.Flags().Lookup("base-path"))
+	_ = viper.BindPFlag("keep-alive", httpCmd.Flags().Lookup("keep-alive"))
+	_ = viper.BindPFlag("keep-alive-interval", httpCmd.Flags().Lookup("keep-alive-interval"))
+
 	// Add subcommands
 	rootCmd.AddCommand(stdioCmd)
+	rootCmd.AddCommand(httpCmd)
 }
 
 func initConfig() {
